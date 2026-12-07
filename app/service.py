@@ -21,6 +21,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 
 from .classifier import LogisticClassifier
 from .dataset import Dataset
+from .diagnostics import DiagnosticStore, build_diagnostic_artifact
 from .label_store import LabelStore
 from .metrics import MetricsRegistry
 
@@ -36,6 +37,7 @@ class TrainingService:
         labels: LabelStore,
         classifier: LogisticClassifier,
         metrics: MetricsRegistry,
+        diagnostics: DiagnosticStore,
         batch_size: int = 8,
         prefetch_depth: int = 2,
     ) -> None:
@@ -43,6 +45,7 @@ class TrainingService:
         self._labels = labels
         self._clf = classifier
         self._metrics = metrics
+        self._diagnostics = diagnostics
         self.batch_size = batch_size
         self.prefetch_depth = prefetch_depth
         self.n_batches = math.ceil(len(dataset.order) / batch_size)
@@ -91,7 +94,26 @@ class TrainingService:
 
             X = [features[sid] for sid in ids]
             y = [labels_used[sid] for sid in ids]
-            loss = self._clf.partial_fit(X, y)
+            # Train the real joint batch trajectory and capture every
+            # per-sample CE checkpoint (before first update + after each).
+            trace = self._clf.fit_batch_trace(X, y)
+            loss = trace["loss"]
+
+            # Freeze the diagnostic artifact BEFORE the batch record becomes
+            # visible via /metrics/batches, so "listed == diagnosable" holds
+            # without a gap. The artifact is never mutated afterwards.
+            artifact = build_diagnostic_artifact(
+                epoch=self._epoch,
+                batch_index=idx,
+                sample_ids=ids,
+                labels_used=labels_used,
+                label_version=label_version,
+                features=X,
+                trace=trace,
+                lr=self._clf.lr,
+                inner_steps=self._clf.inner_epochs,
+            )
+            self._diagnostics.put(artifact)
 
             record = self._metrics.record_batch(
                 epoch=self._epoch,
@@ -140,3 +162,19 @@ class TrainingService:
     def status(self) -> dict:
         with self._take_lock:
             return self._status()
+
+    def progress(self) -> dict:
+        """Lock-free progress snapshot for diagnostic error messages.
+
+        Diagnostic reads must stay available while a take is in flight
+        (the take lock is held across the slow read and the training
+        steps), so this deliberately reads the counters without acquiring
+        ``_take_lock``; integer attribute reads are atomic under the GIL.
+        """
+        return {
+            "epoch": self._epoch,
+            "next_batch_index": self._next_idx,
+            "batches_total": self.n_batches,
+            "batches_remaining": self.n_batches - self._next_idx,
+            "epoch_complete": self._next_idx >= self.n_batches,
+        }

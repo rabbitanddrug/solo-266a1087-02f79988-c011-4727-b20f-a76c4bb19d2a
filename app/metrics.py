@@ -45,6 +45,19 @@ class MetricsRegistry:
         with self._lock:
             return [dict(b) for b in self._batches]
 
+    def get_batch(self, epoch: int, batch_index: int) -> dict | None:
+        """Return one batch record (shallow copy) or None if not recorded."""
+        with self._lock:
+            for b in self._batches:
+                if b["epoch"] == epoch and b["batch_index"] == batch_index:
+                    return dict(b)
+        return None
+
+    def batch_keys(self) -> list[tuple[int, int]]:
+        """All recorded ``(epoch, batch_index)`` keys, in recording order."""
+        with self._lock:
+            return [(b["epoch"], b["batch_index"]) for b in self._batches]
+
     def reads(self) -> dict:
         with self._lock:
             return {
